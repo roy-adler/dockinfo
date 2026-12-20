@@ -241,3 +241,5 @@ fetch('https://dockinfo.royadler.de/packages')
 - **Selective registration**: Only services with `dockinfo.enable=true` appear in listings
 - **No runtime info**: The API does not return container status, ports, or other runtime Docker information
 - **Production ready**: Uses gunicorn WSGI server, not Flask's development server
+- **Only enabled containers are visible**: every endpoint (`/container`, `/list`, `/package`, `/by-label`, `/image`) answers only for containers with `dockinfo.enable=true` and treats all others as not found
+- **No secrets**: environment variables, port mappings and non-`dockinfo.*` labels are never returned, because this API is public

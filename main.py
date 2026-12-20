@@ -85,6 +85,19 @@ def build_service_info(labels: dict, container_name: str) -> dict:
     }
 
 
+def is_enabled(labels: dict) -> bool:
+    """Only containers labelled dockinfo.enable=true are visible through this public API."""
+    return (labels or {}).get('dockinfo.enable', '').lower() == 'true'
+
+
+def get_enabled_container(client, container_name: str):
+    """Return the container if it exists and is enabled; raise NotFound otherwise (no existence oracle)."""
+    container = client.containers.get(container_name)
+    if not is_enabled(container.labels):
+        raise docker.errors.NotFound(f'Container {container_name} not found')
+    return container
+
+
 def get_docker_client():
     """Get Docker client, initializing it lazily if needed."""
     global docker_client
@@ -121,25 +134,29 @@ def get_service_info_from_labels(container_name: str) -> dict:
     """
     try:
         client = get_docker_client()
-        container = client.containers.get(container_name)
+        container = get_enabled_container(client, container_name)
         labels = container.labels or {}
         
         return build_service_info(labels, container.name)
+    except docker.errors.NotFound:
+        return {'error': f'Container {container_name} not found'}
     except docker.errors.DockerException as e:
         logger.error(f"Docker connection error: {e}")
         return {'error': 'Docker daemon not available. Make sure Docker socket is mounted.'}
-    except docker.errors.NotFound:
-        return {'error': f'Container {container_name} not found'}
     except Exception as e:
         logger.error(f"Error getting service info: {e}")
         return {'error': str(e)}
 
 
 def get_container_info(container_name: str) -> dict:
-    """Get full Docker container information including runtime details."""
+    """Get public runtime details of an enabled container.
+
+    Environment variables, ports and non-dockinfo labels are never returned: they hold
+    secrets and infrastructure details, and this API is reachable from the internet.
+    """
     try:
         client = get_docker_client()
-        container = client.containers.get(container_name)
+        container = get_enabled_container(client, container_name)
         attrs = container.attrs
         
         info = {
@@ -148,28 +165,32 @@ def get_container_info(container_name: str) -> dict:
             'image': container.image.tags[0] if container.image.tags else container.image.id,
             'image_id': container.image.id,
             'status': container.status,
-            'labels': container.labels,
+            'labels': {k: v for k, v in (container.labels or {}).items() if k.startswith('dockinfo.')},
             'created': attrs.get('Created'),
-            'ports': attrs.get('NetworkSettings', {}).get('Ports', {}),
-            'environment': attrs.get('Config', {}).get('Env', []),
         }
         
         return info
+    except docker.errors.NotFound:
+        return {'error': f'Container {container_name} not found'}
     except docker.errors.DockerException as e:
         logger.error(f"Docker connection error: {e}")
         return {'error': 'Docker daemon not available. Make sure Docker socket is mounted.'}
-    except docker.errors.NotFound:
-        return {'error': f'Container {container_name} not found'}
     except Exception as e:
         logger.error(f"Error getting container info: {e}")
         return {'error': str(e)}
 
 
 def get_image_info(image_name: str) -> dict:
-    """Get information about a Docker image."""
+    """Get information about a Docker image used by an enabled container."""
     try:
         client = get_docker_client()
         image = client.images.get(image_name)
+        used_by_enabled = any(
+            is_enabled(c.labels) and c.image.id == image.id
+            for c in client.containers.list(all=True)
+        )
+        if not used_by_enabled:
+            raise docker.errors.ImageNotFound(f'Image {image_name} not found')
         
         info = {
             'id': image.id,
@@ -181,11 +202,11 @@ def get_image_info(image_name: str) -> dict:
         }
         
         return info
+    except docker.errors.ImageNotFound:
+        return {'error': f'Image {image_name} not found'}
     except docker.errors.DockerException as e:
         logger.error(f"Docker connection error: {e}")
         return {'error': 'Docker daemon not available. Make sure Docker socket is mounted.'}
-    except docker.errors.ImageNotFound:
-        return {'error': f'Image {image_name} not found'}
     except Exception as e:
         logger.error(f"Error getting image info: {e}")
         return {'error': str(e)}
@@ -298,7 +319,7 @@ def packages_by_label():
         
         for container in all_containers:
             labels = container.labels or {}
-            if labels.get(label_key) == label_value:
+            if is_enabled(labels) and labels.get(label_key) == label_value:
                 service = build_service_info(labels, container.name)
                 if service['name']:
                     matching_services.append(service)
@@ -350,13 +371,15 @@ def list_packages():
 
 @app.route('/list', methods=['GET'])
 def list_containers():
-    """List all containers with basic Docker runtime information."""
+    """List enabled containers (dockinfo.enable=true) with basic Docker runtime information."""
     try:
         client = get_docker_client()
         all_containers = client.containers.list(all=True)
         containers = []
         
         for container in all_containers:
+            if not is_enabled(container.labels):
+                continue
             try:
                 # Safely access container properties
                 image_info = 'unknown'
